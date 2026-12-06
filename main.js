@@ -296,6 +296,48 @@ var layerUpdate = function (update, layerDOM) {
 		triggerBlink(layerDOM);
 		return true;
 	}
+	// Canvas file-node embeds ("is-controlled") render their body inside
+	// a same-origin sandboxed <iframe>. Confirmed live: entering a table
+	// cell there creates a BRAND NEW inner EditorView each time (not the
+	// same reused instance a regular note's own table uses), and that
+	// fresh view's own `root` is briefly wrong (equal to the outer/main
+	// document instead of the iframe's own) until it self-corrects about
+	// one animation frame later -- during which `hasFocus` reads false,
+	// so the gate above skips this update's redraw outright. That skip
+	// is permanent, not just delayed: nothing else ever retries it, so
+	// every single cell-crossing keypress's own redraw was silently
+	// dropped, which is what made the cursor look perpetually one
+	// keypress behind. Poll for a short window after a skipped redraw,
+	// and once focus has genuinely settled, force CM6's own layer
+	// extension to actually recompute cursor positions via
+	// requestMeasure -- toggling layerDOM's CSS classes alone (as a
+	// first attempt at this fix did) only controls the blink animation,
+	// it does NOT make markers() re-run, so the DOM position itself
+	// never gets updated that way.
+	if (update.docChanged || update.selectionSet) {
+		var view = update.view;
+		var win = view.dom.ownerDocument.defaultView || window;
+		var attemptsLeft = 20;
+		var retry = function () {
+			var tableActiveLater = getTableActiveCM(view.state);
+			var isOverTableLater =
+				!view.hasFocus && !!(tableActiveLater && tableActiveLater.hasFocus);
+			if (tableActiveLater === view) return;
+			if (view.hasFocus || isOverTableLater) {
+				layerDOM.toggleClass("cm-overTableCell", isOverTableLater);
+				layerDOM.removeClass("cm-blinkLayer");
+				triggerBlink(layerDOM);
+				var plugin = findCursorLayerPlugin(view);
+				if (plugin && plugin.value && plugin.value.measureReq) {
+					view.requestMeasure(plugin.value.measureReq);
+				}
+				return;
+			}
+			attemptsLeft--;
+			if (attemptsLeft > 0) win.requestAnimationFrame(retry);
+		};
+		win.requestAnimationFrame(retry);
+	}
 	return false;
 };
 
@@ -370,6 +412,13 @@ function findCursorLayerPlugin(view) {
 		return !!p.value && isCursorLayerPlugin(p);
 	});
 }
+
+// Tracks which Canvas file-node (or other "controlled" embed) iframe
+// contentDocuments already have their own focusin workaround registered --
+// see registerFocusWorkarounds' own doc comment. Module-level (not per
+// plugin instance) is fine: an iframe's contentDocument is torn down with
+// its own DOM node regardless, and this plugin is a singleton in practice.
+var registeredIframeDocs = new WeakSet();
 
 /*
  * === Patcher ===
@@ -931,8 +980,7 @@ class NativeCursorPlugin extends obsidian.Plugin {
 		// calls markers() (and this plugin's own patched version of it)
 		// fresh, using the NOW-correct coordsAtPos-based position -
 		// independent of whatever layerUpdate decided earlier.
-		this.registerDomEvent(doc, "focusin", (e) => {
-			var target = e.target;
+		var forceCursorLayerRedrawFor = (target) => {
 			var cmContent = target && target.closest && target.closest(".cm-content");
 			if (!cmContent) return;
 			var view = codemirrorView.EditorView.findFromDOM(cmContent);
@@ -941,6 +989,38 @@ class NativeCursorPlugin extends obsidian.Plugin {
 			if (plugin && plugin.value && plugin.value.measureReq) {
 				view.requestMeasure(plugin.value.measureReq);
 			}
+		};
+		this.registerDomEvent(doc, "focusin", (e) => {
+			var target = e.target;
+			// A Canvas file-node (and any other "controlled" embed) renders
+			// its body inside a same-origin sandboxed <iframe> -- focus
+			// moving into it never bubbles a "focusin" out to this
+			// (outer) document; the outer document instead sees a
+			// regular focusin whose OWN target is the <iframe> element
+			// itself. Dive in and register this exact same workaround
+			// directly on the iframe's own contentDocument (once,
+			// idempotent) so later focus changes WITHIN it (e.g. Ctrl-F/B
+			// crossing a table-cell boundary) are caught directly too --
+			// then also run the fix immediately for THIS transition,
+			// since the lazy registration alone would miss it.
+			if (target instanceof HTMLIFrameElement) {
+				var innerDoc;
+				try {
+					innerDoc = target.contentDocument;
+				} catch {
+					return;
+				}
+				if (!innerDoc) return;
+				if (!registeredIframeDocs.has(innerDoc)) {
+					registeredIframeDocs.add(innerDoc);
+					this.registerDomEvent(innerDoc, "focusin", (ie) => {
+						forceCursorLayerRedrawFor(ie.target);
+					}, true);
+				}
+				forceCursorLayerRedrawFor(innerDoc.activeElement);
+				return;
+			}
+			forceCursorLayerRedrawFor(target);
 		}, true);
 
 		// Work around a core Obsidian Bases bug, confirmed live and
